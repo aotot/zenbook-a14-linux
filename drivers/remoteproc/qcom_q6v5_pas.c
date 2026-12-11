@@ -90,6 +90,8 @@ struct qcom_pas {
 	struct device *dev;
 	struct rproc *rproc;
 
+	bool broken_reset;
+
 	struct qcom_q6v5 q6v5;
 
 	struct clk *xo;
@@ -261,6 +263,9 @@ static int qcom_pas_load(struct rproc *rproc, const struct firmware *fw)
 	struct qcom_pas *pas = rproc->priv;
 	int ret;
 
+	if (pas->broken_reset)
+		return -EOPNOTSUPP;
+
 	/* Store firmware handle to be used in qcom_pas_start() */
 	pas->firmware = fw;
 
@@ -309,6 +314,9 @@ static int qcom_pas_start(struct rproc *rproc)
 {
 	struct qcom_pas *pas = rproc->priv;
 	int ret;
+
+	if (pas->broken_reset)
+		return -EOPNOTSUPP;
 
 	ret = qcom_q6v5_prepare(&pas->q6v5);
 	if (ret)
@@ -473,35 +481,96 @@ static int qcom_pas_stop(struct rproc *rproc)
 static int qcom_pas_attach(struct rproc *rproc)
 {
 	struct qcom_pas *pas = rproc->priv;
+	bool ready_state;
+	bool crash_state;
+	bool stop_state;
 	int ret;
 
+	pas->q6v5.handover_issued = true;
+	pas->q6v5.running = true;
+
+	ret = irq_get_irqchip_state(pas->q6v5.fatal_irq,
+				    IRQCHIP_STATE_LINE_LEVEL, &crash_state);
+	dev_info(pas->dev, "attach: fatal_irq=%d ret=%d state=%d\n",
+		 pas->q6v5.fatal_irq, ret, ret ? -1 : (int)crash_state);
+
+	if (ret)
+		goto disable_running;
+
+	if (crash_state) {
+		dev_err(pas->dev,
+			"Subsystem has crashed before driver probe\n");
+		rproc_report_crash(rproc, RPROC_FATAL_ERROR);
+		ret = -EINVAL;
+		goto disable_running;
+	}
+
+	ret = irq_get_irqchip_state(pas->q6v5.stop_irq,
+				    IRQCHIP_STATE_LINE_LEVEL, &stop_state);
+
+	dev_info(pas->dev, "attach: stop_irq=%d ret=%d state=%d\n",
+		 pas->q6v5.stop_irq, ret, ret ? -1 : stop_state);
+
+	if (ret)
+		goto disable_running;
+
+	if (stop_state || qcom_sysmon_shutdown_irq_state(pas->sysmon)) {
+		dev_info(
+			pas->dev,
+			"Subsystem found stop state set. Falling back to start.\n");
+		goto unroll_attach;
+	}
+
+	ret = irq_get_irqchip_state(pas->q6v5.ready_irq,
+				    IRQCHIP_STATE_LINE_LEVEL, &ready_state);
+
+	dev_info(pas->dev, "attach: ready_irq=%d ret=%d state=%d\n",
+		 pas->q6v5.ready_irq, ret, ret ? -1 : ready_state);
+
+	if (ret)
+		goto disable_running;
+
+	if (unlikely(!ready_state)) {
+		/*
+         * The bootloader may not support early boot, mark the state as
+         * RPROC_OFFLINE so that the PAS driver can load the firmware and
+         * start the remoteproc.
+         */
+		dev_err(pas->dev, "Failed to get subsystem ready interrupt\n");
+		goto unroll_attach;
+	}
+
 	/*
-	 * The remoteproc was already started by the boot firmware (e.g. qebspil)
-	 * and keeps DMAing to its carveout memory. When Linux owns the SMMU (EL2)
-	 * that memory is not mapped, so identity-map the carveout(s) here just
-	 * like qcom_pas_start() does, otherwise the running firmware faults.
-	 */
+     * The remoteproc was already started by the boot firmware.
+     * When Linux owns the SMMU, establish identity mappings for
+     * the carveouts, just as qcom_pas_start() does.
+     */
 	if (pas->dtb_pas_id) {
-		ret = qcom_pas_map_carveout(rproc, pas->dtb_mem_phys, pas->dtb_mem_size);
+		ret = qcom_pas_map_carveout(rproc, pas->dtb_mem_phys,
+					    pas->dtb_mem_size);
 		if (ret)
-			return ret;
+			goto disable_running;
 	}
 
 	ret = qcom_pas_map_carveout(rproc, pas->mem_phys, pas->mem_size);
 	if (ret)
 		goto unmap_dtb_carveout;
 
-	ret = qcom_q6v5_attach(&pas->q6v5);
-	if (ret)
-		goto unmap_carveout;
-
 	return 0;
 
-unmap_carveout:
-	qcom_pas_unmap_carveout(rproc, pas->mem_phys, pas->mem_size);
 unmap_dtb_carveout:
 	if (pas->dtb_pas_id)
-		qcom_pas_unmap_carveout(rproc, pas->dtb_mem_phys, pas->dtb_mem_size);
+		qcom_pas_unmap_carveout(rproc, pas->dtb_mem_phys,
+					pas->dtb_mem_size);
+	goto disable_running;
+
+unroll_attach:
+	if (!pas->broken_reset)
+		pas->rproc->state = RPROC_OFFLINE;
+	ret = -EINVAL;
+disable_running:
+	pas->q6v5.running = false;
+
 	return ret;
 }
 
@@ -580,65 +649,6 @@ static unsigned long qcom_pas_panic(struct rproc *rproc)
 	struct qcom_pas *pas = rproc->priv;
 
 	return qcom_q6v5_panic(&pas->q6v5);
-}
-
-static int qcom_pas_attach(struct rproc *rproc)
-{
-	struct qcom_pas *pas = rproc->priv;
-	bool ready_state;
-	bool crash_state;
-	bool stop_state;
-	int ret;
-
-	pas->q6v5.handover_issued = true;
-
-	pas->q6v5.running = true;
-	ret = irq_get_irqchip_state(pas->q6v5.fatal_irq,
-				    IRQCHIP_STATE_LINE_LEVEL, &crash_state);
-	if (ret)
-		goto disable_running;
-
-	if (crash_state) {
-		dev_err(pas->dev, "Subsystem has crashed before driver probe\n");
-		rproc_report_crash(rproc, RPROC_FATAL_ERROR);
-		ret = -EINVAL;
-		goto disable_running;
-	}
-
-	ret = irq_get_irqchip_state(pas->q6v5.stop_irq,
-				    IRQCHIP_STATE_LINE_LEVEL, &stop_state);
-	if (ret)
-		goto disable_running;
-
-	if (stop_state || qcom_sysmon_shutdown_irq_state(pas->sysmon)) {
-		dev_info(pas->dev, "Subsystem found stop state set. Falling back to start.\n");
-		goto unroll_attach;
-	}
-
-	ret = irq_get_irqchip_state(pas->q6v5.ready_irq,
-				    IRQCHIP_STATE_LINE_LEVEL, &ready_state);
-	if (ret)
-		goto disable_running;
-
-	if (unlikely(!ready_state)) {
-		/*
-		 * The bootloader may not support early boot, mark the state as
-		 * RPROC_OFFLINE so that the PAS driver can load the firmware and
-		 * start the remoteproc.
-		 */
-		dev_err(pas->dev, "Failed to get subsystem ready interrupt\n");
-		goto unroll_attach;
-	}
-
-	return 0;
-
-unroll_attach:
-	pas->rproc->state = RPROC_OFFLINE;
-	ret = -EINVAL;
-disable_running:
-	pas->q6v5.running = false;
-
-	return ret;
 }
 
 static void qcom_pas_coredump(struct rproc *rproc)
@@ -984,6 +994,7 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	rproc_coredump_set_elf_info(rproc, ELFCLASS32, EM_NONE);
 
 	pas = rproc->priv;
+	pas->broken_reset = device_property_read_bool(&pdev->dev, "qcom,broken-reset");
 	pas->dev = &pdev->dev;
 	pas->rproc = rproc;
 	pas->minidump_id = desc->minidump_id;
@@ -1058,8 +1069,16 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	if (pas->dtb_pas_id)
 		pas->dtb_pas_ctx->use_tzmem = desc->needs_tzmem || rproc->has_iommu;
 
-	if (desc->early_boot)
+	if (desc->early_boot || pas->broken_reset)
 		pas->rproc->state = RPROC_DETACHED;
+
+	if (pas->broken_reset) {
+		rproc->recovery_disabled = true;
+		dev_info(pas->dev, "Reset unavailable, operating in attach-only mode\n");
+	}
+
+	if (pas->broken_reset)
+		rproc->recovery_disabled = true;
 
 	ret = qcom_pas_setup_tmd(pas, desc);
 	if (ret)
