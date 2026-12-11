@@ -52,6 +52,24 @@
 	status = "okay";
 };
 
+&remoteproc_adsp {
+	qcom,broken-reset;
+
+	glink-edge {
+		fastrpc {
+			/*
+			 * SCM memory ownership assignment requires Gunyah.
+			 * Disable VMID-based assignment when running at EL2.
+			 */
+			qcom,vmids = <>;
+		};
+	};
+};
+
+&remoteproc_cdsp {
+	qcom,broken-reset;
+};
+
 /*
  * The "SBSA watchdog" is implemented in software in Gunyah
  * and can't be used when running in EL2.
