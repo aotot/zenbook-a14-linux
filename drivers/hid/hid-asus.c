@@ -102,6 +102,8 @@ MODULE_DESCRIPTION("Asus HID Keyboard and TouchPad");
 #define QUIRK_ROG_ALLY_XPAD		BIT(13)
 #define QUIRK_HID_FN_LOCK		BIT(14)
 #define QUIRK_FILTER_CAMERA_COMPANION	BIT(15)
+#define QUIRK_NO_KBD_INIT	BIT(16)
+#define QUIRK_A14_KEYBOARD	BIT(17)
 
 #define I2C_KEYBOARD_QUIRKS			(QUIRK_FIX_NOTEBOOK_REPORT | \
 						 QUIRK_NO_INIT_REPORTS | \
@@ -176,6 +178,7 @@ struct asus_drvdata {
 	bool battery_in_query;
 	unsigned long battery_next_query;
 	struct asus_hid_listener listener;
+	struct led_classdev kbd_backlight;
 	bool fn_lock;
 	struct asus_xgm_led *xgm_led;
 };
@@ -979,6 +982,16 @@ static bool asus_has_report_id(struct hid_device *hdev, u16 report_id)
 	return false;
 }
 
+static int asus_kbd_backlight_set_blocking(struct led_classdev *led,
+		enum led_brightness brightness)
+{
+	struct asus_drvdata *drvdata =
+		container_of(led, struct asus_drvdata, kbd_backlight);
+
+	asus_kbd_set_brightness(drvdata->hdev, brightness);
+	return 0;
+}
+
 static int asus_kbd_register_leds(struct hid_device *hdev)
 {
 	struct asus_drvdata *drvdata = hid_get_drvdata(hdev);
@@ -1007,6 +1020,24 @@ static int asus_kbd_register_leds(struct hid_device *hdev)
 		udev = interface_to_usbdev(intf);
 		validate_mcu_fw_version(hdev,
 			le16_to_cpu(udev->descriptor.idProduct));
+	}
+
+	if ((drvdata->quirks & QUIRK_A14_KEYBOARD)) {
+		const u8 buf[FEATURE_KBD_REPORT_SIZE] = {
+			FEATURE_KBD_REPORT_ID, 0xd0, 0x8f, 0x01
+		};
+
+		ret = asus_kbd_set_report(hdev, buf, sizeof(buf));
+		if (ret < 0)
+			return ret;
+
+		drvdata->kbd_backlight.name = "asus::kbd_backlight";
+		drvdata->kbd_backlight.max_brightness = 3;
+		drvdata->kbd_backlight.brightness_set_blocking =
+			asus_kbd_backlight_set_blocking;
+
+		return devm_led_classdev_register(&hdev->dev,
+						  &drvdata->kbd_backlight);
 	}
 
 	drvdata->listener.brightness_set = asus_kbd_backlight_set;
@@ -1433,13 +1464,16 @@ static int asus_start_multitouch(struct hid_device *hdev)
 static void asus_initialize_reports(struct hid_device *hdev)
 {
 	int ret;
+	struct asus_drvdata *drvdata = hid_get_drvdata(hdev);
 
-	for (int r = 0; r < ARRAY_SIZE(asus_report_id_init); r++) {
-		if (asus_has_report_id(hdev, asus_report_id_init[r])) {
-			ret = asus_kbd_init(hdev, asus_report_id_init[r]);
-			if (ret < 0)
-				hid_warn(hdev, "Failed to initialize 0x%x: %d.\n",
-					 asus_report_id_init[r], ret);
+	if (!(drvdata->quirks & QUIRK_NO_KBD_INIT)) {
+		for (int r = 0; r < ARRAY_SIZE(asus_report_id_init); r++) {
+			if (asus_has_report_id(hdev, asus_report_id_init[r])) {
+				ret = asus_kbd_init(hdev, asus_report_id_init[r]);
+				if (ret < 0)
+					hid_warn(hdev, "Failed to initialize 0x%x: %d.\n",
+						 asus_report_id_init[r], ret);
+			}
 		}
 	}
 }
@@ -1810,6 +1844,9 @@ static const __u8 *asus_report_fixup(struct hid_device *hdev, __u8 *rdesc,
 static const struct hid_device_id asus_devices[] = {
 	{ HID_I2C_DEVICE(USB_VENDOR_ID_ASUSTEK,
 		USB_DEVICE_ID_ASUSTEK_I2C_KEYBOARD), I2C_KEYBOARD_QUIRKS},
+	{ HID_I2C_DEVICE(USB_VENDOR_ID_ASUSTEK,
+		USB_DEVICE_ID_ASUSTEK_I2C_ZENBOOK_A14_KEYBOARD),
+	  QUIRK_NO_KBD_INIT | QUIRK_USE_KBD_BACKLIGHT | QUIRK_A14_KEYBOARD },
 	{ HID_I2C_DEVICE(USB_VENDOR_ID_ASUSTEK,
 		USB_DEVICE_ID_ASUSTEK_I2C_ZENBOOK_KEYBOARD),
 	  I2C_KEYBOARD_QUIRKS | QUIRK_FILTER_CAMERA_COMPANION },
